@@ -199,122 +199,146 @@ export class UsersRouter extends ClassesRouter {
   }
 
   async handleLogIn(req) {
-    const user = await this._authenticateUserFromRequest(req);
-    const authData = req.body && req.body.authData;
-    // Check if user has provided their required auth providers
-    Auth.checkIfUserHasProvidedConfiguredProvidersForLogin(
-      req,
-      authData,
-      user.authData,
-      req.config
-    );
-
-    let authDataResponse;
-    let validatedAuthData;
-    if (authData) {
-      const res = await Auth.handleAuthDataValidation(
+    try {
+      const user = await this._authenticateUserFromRequest(req);
+      const authData = req.body && req.body.authData;
+      // Check if user has provided their required auth providers
+      Auth.checkIfUserHasProvidedConfiguredProvidersForLogin(
+        req,
         authData,
-        new RestWrite(
-          req.config,
-          req.auth,
-          '_User',
-          { objectId: user.objectId },
-          req.body || {},
-          user,
-          req.info.clientSDK,
-          req.info.context
-        ),
-        user
+        user.authData,
+        req.config
       );
-      authDataResponse = res.authDataResponse;
-      validatedAuthData = res.authData;
-    }
 
-    // handle password expiry policy
-    if (req.config.passwordPolicy && req.config.passwordPolicy.maxPasswordAge) {
-      let changedAt = user._password_changed_at;
+      let authDataResponse;
+      let validatedAuthData;
+      if (authData) {
+        const res = await Auth.handleAuthDataValidation(
+          authData,
+          new RestWrite(
+            req.config,
+            req.auth,
+            '_User',
+            { objectId: user.objectId },
+            req.body || {},
+            user,
+            req.info.clientSDK,
+            req.info.context
+          ),
+          user
+        );
+        authDataResponse = res.authDataResponse;
+        validatedAuthData = res.authData;
+      }
 
-      if (!changedAt) {
+      // handle password expiry policy
+      if (req.config.passwordPolicy && req.config.passwordPolicy.maxPasswordAge) {
+        let changedAt = user._password_changed_at;
+
+        if (!changedAt) {
         // password was created before expiry policy was enabled.
         // simply update _User object so that it will start enforcing from now
-        changedAt = new Date();
-        req.config.database.update(
-          '_User',
-          { username: user.username },
-          { _password_changed_at: Parse._encode(changedAt) }
-        );
-      } else {
+          changedAt = new Date();
+          req.config.database.update(
+            '_User',
+            { username: user.username },
+            { _password_changed_at: Parse._encode(changedAt) }
+          );
+        } else {
         // check whether the password has expired
-        if (changedAt.__type == 'Date') {
-          changedAt = new Date(changedAt.iso);
+          if (changedAt.__type == 'Date') {
+            changedAt = new Date(changedAt.iso);
+          }
+          // Calculate the expiry time.
+          const expiresAt = new Date(
+            changedAt.getTime() + 86400000 * req.config.passwordPolicy.maxPasswordAge
+          );
+          if (expiresAt < new Date())
+          // fail of current time is past password expiry time
+          { throw new Parse.Error(
+            Parse.Error.OBJECT_NOT_FOUND,
+            'Your password has expired. Please reset your password.'
+          ); }
         }
-        // Calculate the expiry time.
-        const expiresAt = new Date(
-          changedAt.getTime() + 86400000 * req.config.passwordPolicy.maxPasswordAge
-        );
-        if (expiresAt < new Date())
-        // fail of current time is past password expiry time
-        { throw new Parse.Error(
-          Parse.Error.OBJECT_NOT_FOUND,
-          'Your password has expired. Please reset your password.'
-        ); }
       }
-    }
 
-    // Remove hidden properties.
-    UsersRouter.removeHiddenProperties(user);
+      // Remove hidden properties.
+      UsersRouter.removeHiddenProperties(user);
 
-    await req.config.filesController.expandFilesInObject(req.config, user);
+      await req.config.filesController.expandFilesInObject(req.config, user);
 
-    // Before login trigger; throws if failure
-    await maybeRunTrigger(
-      TriggerTypes.beforeLogin,
-      req.auth,
-      Parse.User.fromJSON(Object.assign({ className: '_User' }, user)),
-      null,
-      req.config,
-      req.info.context
-    );
-
-    // If we have some new validated authData update directly
-    if (validatedAuthData && Object.keys(validatedAuthData).length) {
-      await req.config.database.update(
-        '_User',
-        { objectId: user.objectId },
-        { authData: validatedAuthData },
-        {}
+      // Before login trigger; throws if failure
+      await maybeRunTrigger(
+        TriggerTypes.beforeLogin,
+        req.auth,
+        Parse.User.fromJSON(Object.assign({ className: '_User' }, user)),
+        null,
+        req.config,
+        req.info.context
       );
+
+      // If we have some new validated authData update directly
+      if (validatedAuthData && Object.keys(validatedAuthData).length) {
+        await req.config.database.update(
+          '_User',
+          { objectId: user.objectId },
+          { authData: validatedAuthData },
+          {}
+        );
+      }
+
+      const { sessionData, createSession } = RestWrite.createSession(req.config, {
+        userId: user.objectId,
+        createdWith: {
+          action: 'login',
+          authProvider: 'password',
+        },
+        installationId: req.info.installationId,
+      });
+
+      user.sessionToken = sessionData.sessionToken;
+
+      await createSession();
+
+      const afterLoginUser = Parse.User.fromJSON(Object.assign({ className: '_User' }, user));
+      await maybeRunTrigger(
+        TriggerTypes.afterLogin,
+        { ...req.auth, user: afterLoginUser },
+        afterLoginUser,
+        null,
+        req.config,
+        req.info.context
+      );
+
+      if (authDataResponse) {
+        user.authDataResponse = authDataResponse;
+      }
+      await req.config.authDataManager.runAfterFind(req, user.authData);
+
+      if (req.config.auditLogController) {
+        req.config.auditLogController.logUserLogin({
+          auth: { ...req.auth, user: afterLoginUser, sessionToken: user.sessionToken ? '***masked***' : undefined },
+          req,
+          username: user.username || user.email,
+          success: true,
+          loginMethod: authData ? 'oauth' : 'password',
+        });
+      }
+
+      return { response: user };
+    } catch (error) {
+      if (req.config.auditLogController) {
+        req.config.auditLogController.logUserLogin({
+          auth: req.auth,
+          req,
+          username: req.body?.username || req.body?.email || req.query?.username || req.query?.email,
+          success: false,
+          error: error.message,
+          loginMethod: req.body?.authData ? 'oauth' : 'password',
+        });
+      }
+      throw error;
     }
-
-    const { sessionData, createSession } = RestWrite.createSession(req.config, {
-      userId: user.objectId,
-      createdWith: {
-        action: 'login',
-        authProvider: 'password',
-      },
-      installationId: req.info.installationId,
-    });
-
-    user.sessionToken = sessionData.sessionToken;
-
-    await createSession();
-
-    const afterLoginUser = Parse.User.fromJSON(Object.assign({ className: '_User' }, user));
-    await maybeRunTrigger(
-      TriggerTypes.afterLogin,
-      { ...req.auth, user: afterLoginUser },
-      afterLoginUser,
-      null,
-      req.config,
-      req.info.context
-    );
-
-    if (authDataResponse) {
-      user.authDataResponse = authDataResponse;
-    }
-    await req.config.authDataManager.runAfterFind(req, user.authData);
-
-    return { response: user };
   }
 
   /**
@@ -332,40 +356,65 @@ export class UsersRouter extends ClassesRouter {
    * different reasons from /login
    */
   async handleLogInAs(req) {
-    if (!req.auth.isMaster) {
-      throw new Parse.Error(Parse.Error.OPERATION_FORBIDDEN, 'master key is required');
+    try {
+      if (!req.auth.isMaster) {
+        throw new Parse.Error(Parse.Error.OPERATION_FORBIDDEN, 'master key is required');
+      }
+
+      const userId = req.body?.userId || req.query.userId;
+      if (!userId) {
+        throw new Parse.Error(
+          Parse.Error.INVALID_VALUE,
+          'userId must not be empty, null, or undefined'
+        );
+      }
+
+      const queryResults = await req.config.database.find('_User', { objectId: userId });
+      const user = queryResults[0];
+      if (!user) {
+        throw new Parse.Error(Parse.Error.OBJECT_NOT_FOUND, 'user not found');
+      }
+
+      this._sanitizeAuthData(user);
+
+      const { sessionData, createSession } = RestWrite.createSession(req.config, {
+        userId,
+        createdWith: {
+          action: 'login',
+          authProvider: 'masterkey',
+        },
+        installationId: req.info.installationId,
+      });
+
+      user.sessionToken = sessionData.sessionToken;
+
+      await createSession();
+
+      if (req.config.auditLogController) {
+        const afterLoginUser = Parse.User.fromJSON(Object.assign({ className: '_User' }, user));
+        req.config.auditLogController.logUserLogin({
+          auth: { ...req.auth, user: afterLoginUser, sessionToken: user.sessionToken ? '***masked***' : undefined },
+          req,
+          username: user.username || user.email || userId,
+          success: true,
+          loginMethod: 'masterkey',
+        });
+      }
+
+      return { response: user };
+    } catch (error) {
+      if (req.config.auditLogController) {
+        req.config.auditLogController.logUserLogin({
+          auth: req.auth,
+          req,
+          username: req.body?.userId || req.query.userId,
+          success: false,
+          error: error.message,
+          loginMethod: 'masterkey',
+        });
+      }
+      throw error;
     }
-
-    const userId = req.body?.userId || req.query.userId;
-    if (!userId) {
-      throw new Parse.Error(
-        Parse.Error.INVALID_VALUE,
-        'userId must not be empty, null, or undefined'
-      );
-    }
-
-    const queryResults = await req.config.database.find('_User', { objectId: userId });
-    const user = queryResults[0];
-    if (!user) {
-      throw new Parse.Error(Parse.Error.OBJECT_NOT_FOUND, 'user not found');
-    }
-
-    this._sanitizeAuthData(user);
-
-    const { sessionData, createSession } = RestWrite.createSession(req.config, {
-      userId,
-      createdWith: {
-        action: 'login',
-        authProvider: 'masterkey',
-      },
-      installationId: req.info.installationId,
-    });
-
-    user.sessionToken = sessionData.sessionToken;
-
-    await createSession();
-
-    return { response: user };
   }
 
   handleVerifyPassword(req) {

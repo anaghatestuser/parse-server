@@ -155,6 +155,9 @@ RestWrite.prototype.execute = function () {
       return this.cleanUserAuthData();
     })
     .then(() => {
+      return this.logAuditDataWrite();
+    })
+    .then(() => {
       // Append the authDataResponse if exists
       if (this.authDataResponse) {
         if (this.response && this.response.response) {
@@ -1801,6 +1804,74 @@ RestWrite.prototype.cleanUserAuthData = function () {
       }
     }
   }
+};
+
+RestWrite.prototype.logAuditDataWrite = function () {
+  if (!this.config.auditLogController || !this.config.auditLogController.isEnabled()) {
+    return Promise.resolve();
+  }
+
+  // Skip only master key operations without a user context
+  // Maintenance mode operations should still be audited
+  if (this.auth.isMaster && !this.auth.user) {
+    return Promise.resolve();
+  }
+
+  if (!this.response || !this.response.response) {
+    return Promise.resolve();
+  }
+
+  const objectId = this.response.response.objectId;
+  const isCreate = !this.query;
+  const isUpdate = !!this.query;
+
+  // Check if ACL was modified, including cases where ACL was added or removed
+  const originalACL = this.originalData?.ACL ?? null;
+  const newACL = this.data?.ACL ?? null;
+  const aclModified = isUpdate && JSON.stringify(originalACL) !== JSON.stringify(newACL);
+
+  try {
+    if (isCreate) {
+      this.config.auditLogController.logDataCreate({
+        auth: this.auth,
+        req: { config: this.config },
+        className: this.className,
+        objectId: objectId,
+        data: this.data,
+        success: true,
+      });
+    } else if (isUpdate) {
+      // Extract only the fields that were updated
+      const updatedFields = Object.keys(this.data);
+
+      this.config.auditLogController.logDataUpdate({
+        auth: this.auth,
+        req: { config: this.config },
+        className: this.className,
+        objectId: objectId,
+        updatedFields: updatedFields,
+        success: true,
+      });
+    }
+
+    // If ACL was modified, log it separately
+    if (aclModified) {
+      this.config.auditLogController.logACLModify({
+        auth: this.auth,
+        req: { config: this.config },
+        className: this.className,
+        objectId: objectId,
+        oldACL: originalACL,
+        newACL: newACL,
+        success: true,
+      });
+    }
+  } catch (error) {
+    // Don't fail the write if audit logging fails
+    this.config.loggerController.error('Audit logging error in RestWrite', { error });
+  }
+
+  return Promise.resolve();
 };
 
 RestWrite.prototype._updateResponseWithData = function (response, data) {
